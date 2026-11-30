@@ -11,7 +11,7 @@ const Vendor = require('../models/Vendor');
 const orderRouter = require('../routes/order');
 
 const productId = '507f1f77bcf86cd799439012';
-const orderId = '507f1f77bcf86cd799439013';
+  let orderId = '507f1f77bcf86cd799439013';
 const customerA = '507f1f77bcf86cd799439014';
 const customerB = '507f1f77bcf86cd799439015';
 
@@ -68,17 +68,18 @@ test('customer checkout persists order before clearing only that customer?s purc
   Order.create = async (data) => {
     events.push('order');
     if (failingOrder) throw new Error('simulated order persistence failure');
+    orderId = data._id || orderId;
     return { _id: orderId, ...data };
   };
   Cart.updateOne = async (filter, update) => {
     events.push('cart');
     assert.deepEqual(filter.user, authenticatedUserId);
-    assert.equal(String(filter.processedOrderIds.$ne), orderId);
+    assert.equal(String(filter.processedOrderIds.$ne), String(orderId));
     const predicates = update[0].$set.items.$filter.cond.$not[0].$or;
     assert.equal(predicates[0].$and[0].$eq[0].$ifNull[0], '$$item.sourceType');
     assert.deepEqual(predicates[0].$and[1].$in[1].map(String), [productId]);
     assert.deepEqual(predicates[1].$and[1].$in[1], []);
-    assert.deepEqual(update[0].$set.processedOrderIds.$concatArrays[1].map(String), [orderId]);
+    assert.deepEqual(update[0].$set.processedOrderIds.$concatArrays[1].map(String), [String(orderId)]);
     return { acknowledged: true, modifiedCount: 1 };
   };
 

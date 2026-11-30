@@ -14,6 +14,9 @@ const Product = require('../models/Product');
 const Vendor = require('../models/Vendor');
 const { registerAdmin } = require('../controllers/admincontroller');
 const { protectAdmin } = require('../middleware/protectAdmin');
+const { createOrderRefund } = require('../services/orderRefundService');
+const { transitionPayout } = require('../services/affiliatePayoutService');
+const { dvepoCommissionSummary } = require('../services/financialReportingService');
 const ORDER_STATUSES = new Set(Order.schema.path('status').enumValues);
 const ORDER_ID_PATTERN = /^[0-9a-f]{24}$/i;
 const VENDOR_APPROVAL_STATUSES = new Set(['pending', 'approved', 'rejected']);
@@ -306,5 +309,36 @@ router.patch('/orders/:id/status', protectAdmin, updateOrderStatus);
   
 router.delete('/orders/:id', protectAdmin, (_req, res) =>
   res.status(405).json({ message: 'Order history cannot be permanently deleted' }));
+
+router.get('/financials/commission', protectAdmin, async (req, res) => {
+  try {
+    return res.json({ financials: await dvepoCommissionSummary(req.query) });
+  } catch (error) {
+    return res.status(error.status || 500).json({ message: error.status ? error.message : 'Failed to load commission report' });
+  }
+});
+
+router.post('/financials/orders/:orderId/refunds', protectAdmin, async (req, res) => {
+  try {
+    const refund = await createOrderRefund(req.params.orderId, req.admin._id, {
+      lines: req.body?.lines,
+      reason: req.body?.reason,
+      idempotencyKey: req.get?.('Idempotency-Key') || req.headers?.['idempotency-key'],
+    });
+    return res.status(201).json({ refund });
+  } catch (error) {
+    return res.status(error.status || 500).json({ message: error.status ? error.message : 'Failed to record refund' });
+  }
+});
+
+router.post('/financials/affiliate-payouts/:payoutId/:action', protectAdmin, async (req, res) => {
+  if (!['approve', 'reject', 'complete'].includes(req.params.action)) return res.status(400).json({ message: 'Invalid payout action' });
+  try {
+    const payout = await transitionPayout(req.params.payoutId, req.params.action, req.admin._id, req.body?.paymentReference);
+    return res.json({ payout });
+  } catch (error) {
+    return res.status(error.status || 500).json({ message: error.status ? error.message : 'Failed to update payout' });
+  }
+});
 
 module.exports = router;

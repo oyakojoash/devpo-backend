@@ -1,6 +1,28 @@
 
 const mongoose = require('mongoose');
 
+const commissionSnapshotSchema = new mongoose.Schema({
+  order: { type: mongoose.Schema.Types.ObjectId, ref: 'Order', required: true, immutable: true },
+  orderLine: { type: mongoose.Schema.Types.ObjectId, required: true, immutable: true },
+  merchant: { type: mongoose.Schema.Types.ObjectId, ref: 'Merchant', required: true, immutable: true },
+  merchantName: { type: String, default: '', immutable: true },
+  product: { type: mongoose.Schema.Types.ObjectId, ref: 'MerchantProduct', required: true, immutable: true },
+  productName: { type: String, required: true, immutable: true },
+  affiliate: { type: mongoose.Schema.Types.ObjectId, ref: 'Affiliate', required: true, immutable: true },
+  referral: { type: mongoose.Schema.Types.ObjectId, ref: 'AffiliateReferral', required: true, immutable: true },
+  subscriptionPlan: { type: String, enum: ['free', 'growth', 'premium'], required: true, immutable: true },
+  subscriptionPlanName: { type: String, required: true, immutable: true },
+  commissionRate: { type: Number, required: true, min: 0, max: 1, immutable: true },
+  unitPriceKsh: { type: Number, required: true, min: 0, immutable: true },
+  quantity: { type: Number, required: true, min: 1, immutable: true },
+  commissionableAmountKsh: { type: Number, required: true, min: 0, immutable: true },
+  commissionKsh: { type: Number, required: true, min: 0, immutable: true },
+  affiliateKsh: { type: Number, required: true, min: 0, immutable: true },
+  dvepoKsh: { type: Number, required: true, min: 0, immutable: true },
+  currency: { type: String, required: true, immutable: true },
+  calculatedAt: { type: Date, required: true, immutable: true },
+}, { _id: false, strict: 'throw' });
+
 const orderSchema = new mongoose.Schema({
   user: {
     type: mongoose.Schema.Types.ObjectId,
@@ -39,6 +61,17 @@ const orderSchema = new mongoose.Schema({
       image: String,
       currency: { type: String, default: 'KES' },
       stockRestored: { type: Boolean, default: false },
+      affiliateAttribution: {
+        affiliate: { type: mongoose.Schema.Types.ObjectId, ref: 'Affiliate', immutable: true },
+        referral: { type: mongoose.Schema.Types.ObjectId, ref: 'AffiliateReferral', immutable: true },
+        attributedAt: { type: Date, immutable: true },
+      },
+      commissionSnapshot: { type: commissionSnapshotSchema, default: undefined, immutable: true },
+      refundedQuantity: { type: Number, default: 0, min: 0 },
+      refundedAmountKsh: { type: Number, default: 0, min: 0 },
+      refundedCommissionKsh: { type: Number, default: 0, min: 0 },
+      refundedAffiliateKsh: { type: Number, default: 0, min: 0 },
+      refundedDvepoKsh: { type: Number, default: 0, min: 0 },
     },
   ],
 

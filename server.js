@@ -14,11 +14,17 @@ const AffiliateReferral = require('./models/AffiliateReferral');
 const AffiliateRecruitmentReferral = require('./models/AffiliateRecruitmentReferral');
 const MerchantSubscription = require('./models/MerchantSubscription');
 const SubscriptionPayment = require('./models/SubscriptionPayment');
+const AffiliateAttribution = require('./models/AffiliateAttribution');
+const AffiliateEarning = require('./models/AffiliateEarning');
+const AffiliatePayout = require('./models/AffiliatePayout');
+const AffiliateFinancialAccount = require('./models/AffiliateFinancialAccount');
+const OrderRefund = require('./models/OrderRefund');
 const { ensureOrderIdempotencyIndex } = require('./utils/orderIndexReadiness');
 const { ensureMessagingIndexes } = require('./utils/messagingIndexReadiness');
 const { ensureAffiliatePromotionIndex } = require('./utils/affiliatePromotionIndexReadiness');
 const { ensureAffiliateReferralIndexes } = require('./utils/affiliateReferralIndexReadiness');
 const { ensureSubscriptionIndexes } = require('./utils/subscriptionIndexReadiness');
+const { ensureFinancialIndexes } = require('./utils/financialIndexReadiness');
 
 dotenv.config();
 
@@ -40,6 +46,7 @@ const allowedOrigins = new Set([
   'https://devpo-frontend.onrender.com',
   'https://devpo1-frontend.onrender.com',
   'https://dvepo-vendor.vercel.app',
+  'https://dvepo-affiliate.vercel.app',
   'http://localhost:3000',
 ]);
 
@@ -105,6 +112,8 @@ const merchantOrderRoutes = require('./routes/merchantOrders');
 const messagesRoutes = require('./routes/messages');
 const storiesRoutes = require('./routes/stories');
 const { createMerchantSubscriptionRouter } = require('./routes/merchantSubscription');
+const { createAffiliateAttributionRouter } = require('./routes/affiliateAttribution');
+const { createAffiliateFinancialsRouter } = require('./routes/affiliateFinancials');
 
 app.use('/api/images', (req, res, next) => {
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -121,6 +130,8 @@ app.use('/api/merchant-auth', createMerchantAuthRouter());
 app.use('/api/affiliate-auth', createAffiliateAuthRouter());
 app.use('/api/affiliate/promotions', createAffiliatePromotionsRouter());
 app.use('/api/affiliate/referrals', createAffiliateReferralsRouter());
+app.use('/api/affiliate/attribution', createAffiliateAttributionRouter());
+app.use('/api/affiliate/financials', createAffiliateFinancialsRouter());
 app.use('/api/merchant/store', createMerchantStoreRouter());
 app.use('/api/merchant/settings', createMerchantSettingsRouter());
 app.use('/api/merchant/orders', merchantOrderRoutes);
@@ -150,6 +161,7 @@ async function start({
   affiliatePromotionIndexReadiness,
   affiliateReferralIndexReadiness,
   subscriptionIndexReadiness,
+  financialIndexReadiness,
 } = {}) {
   await dbConnection.connect(process.env.MONGO_URI, { maxPoolSize: 20 });
 
@@ -207,6 +219,19 @@ async function start({
       code: error?.code || 'SUBSCRIPTION_INDEX_NOT_READY',
     });
     throw new Error('Required Merchant subscription indexes are not ready');
+  }
+
+  try {
+    if (financialIndexReadiness) await financialIndexReadiness();
+    else if (dbConnection === mongoose) await ensureFinancialIndexes({
+      AffiliateAttribution, AffiliateEarning, AffiliatePayout, AffiliateFinancialAccount, OrderRefund,
+    });
+  } catch (error) {
+    logger.error('Required financial indexes are not ready; HTTP server will not start.', {
+      name: error?.name || 'Error',
+      code: error?.code || 'FINANCIAL_INDEX_NOT_READY',
+    });
+    throw new Error('Required financial indexes are not ready');
   }
 
   const db = dbConnection.connection.db;

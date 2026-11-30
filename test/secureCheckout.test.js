@@ -139,7 +139,7 @@ test('checkout enforces marketplace visibility and safely recovers keyed retries
     const cartPredicate = state.cartCalls[0].update[0].$set.items.$filter.cond.$not[0].$or;
     assert.deepEqual(cartPredicate[0].$and[1].$in[1].map(String), [visibleProductId]);
     assert.deepEqual(cartPredicate[1].$and[1].$in[1], []);
-    assert.deepEqual(state.cartCalls[0].update[0].$set.processedOrderIds.$concatArrays[1].map(String), [res.body._id]);
+    assert.deepEqual(state.cartCalls[0].update[0].$set.processedOrderIds.$concatArrays[1].map(String), [String(res.body._id)]);
   });
 
   await t.test('order persistence failure leaves the cart untouched', async () => {
@@ -183,7 +183,7 @@ test('checkout enforces marketplace visibility and safely recovers keyed retries
     assert.equal(recoveredResponse.body._id, failedResponse.body.orderId);
     assert.equal(state.creates, beforeCreates + 1);
     assert.equal(state.cartCalls.at(-1).filter.user, customerA);
-    assert.equal(String(state.cartCalls.at(-1).filter.processedOrderIds.$ne), failedResponse.body.orderId);
+    assert.equal(String(state.cartCalls.at(-1).filter.processedOrderIds.$ne), String(failedResponse.body.orderId));
   });
 
   await t.test('reusing a key for a different checkout payload conflicts', async () => {

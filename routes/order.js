@@ -9,6 +9,7 @@ const { protect, isAdmin } = require('../middleware/auth');
 const { getUserOrders, getOrderById, cancelOrder } = require('../controllers/orderController');
 const crypto = require('crypto');
 const { notifyMerchants, notifyVendors, notifyCustomer } = require('../services/orderNotifications');
+const { applyCommissionSnapshots, ensureAffiliateEarnings } = require('../services/orderFinancialService');
 
 const router = express.Router();
 
@@ -118,6 +119,7 @@ router.post('/', protect, async (req, res) => {
       return res.status(409).json({ message: 'Idempotency-Key was already used for a different order' });
     }
     try {
+      await ensureAffiliateEarnings(order);
       await clearPurchasedLines(order);
       return sendOrder(200, order);
     } catch (error) {
@@ -161,7 +163,7 @@ router.post('/', protect, async (req, res) => {
     const vendorGroups = new Map();
     for (const product of products) {
       const index = orderProducts.length;
-      orderProducts.push({ productId: product._id, name: product.name, price: product.price, quantity: quantities.get(`product:${product._id}`), sourceType: 'product', ownerType: 'vendor', ownerStoreId: product.vendorId, image: product.image, currency: 'KES' });
+      orderProducts.push({ _id: new mongoose.Types.ObjectId(), productId: product._id, name: product.name, price: product.price, quantity: quantities.get(`product:${product._id}`), sourceType: 'product', ownerType: 'vendor', ownerStoreId: product.vendorId, image: product.image, currency: 'KES' });
       const group = vendorGroups.get(String(product.vendorId)) || { vendorId: product.vendorId, productIndexes: [] };
       group.productIndexes.push(index); vendorGroups.set(String(product.vendorId), group);
     }
@@ -171,12 +173,15 @@ router.post('/', protect, async (req, res) => {
       const quantity = quantities.get(`merchantProduct:${product._id}`);
       const index = orderProducts.length;
       const image = (product.images || [])[0] || '';
-      orderProducts.push({ productId: product._id, name: product.name, price: product.retail.price, quantity, sourceType: 'merchantProduct', ownerType: 'merchant', ownerId: product.merchant, ownerStoreId: stores[0].id, image, currency: product.currency || 'KES' });
+      orderProducts.push({ _id: new mongoose.Types.ObjectId(), productId: product._id, name: product.name, price: product.retail.price, quantity, sourceType: 'merchantProduct', ownerType: 'merchant', ownerId: product.merchant, ownerStoreId: stores[0].id, image, currency: product.currency || 'KES' });
       const group = merchantGroups.get(String(product.merchant)) || { merchant: product.merchant, productIndexes: [], status: 'pending' };
       group.productIndexes.push(index); merchantGroups.set(String(product.merchant), group);
     }
+    const orderId = new mongoose.Types.ObjectId();
+    await applyCommissionSnapshots(orderProducts, req.user._id, { orderId });
     const totalPrice = orderProducts.reduce((sum, item) => sum + item.price * item.quantity, 0);
     const orderData = {
+      _id: orderId,
       user: req.user._id,
       userInfo,
       ...(shippingAddress ? { shippingAddress } : {}),
@@ -194,6 +199,7 @@ router.post('/', protect, async (req, res) => {
       checkoutSession = await mongoose.startSession();
       await checkoutSession.withTransaction(async () => {
         [order] = await Order.create([orderData], { session: checkoutSession });
+        await ensureAffiliateEarnings(order, { session: checkoutSession });
         for (const item of orderProducts.filter((line) => line.sourceType === 'merchantProduct')) {
           const updated = await MerchantProduct.findOneAndUpdate(
             { _id: item.productId, merchant: item.ownerId, model: 'retail', status: 'active', 'retail.stock': { $gte: item.quantity } },
@@ -207,6 +213,7 @@ router.post('/', protect, async (req, res) => {
       });
     } else {
       order = await Order.create(orderData);
+      await ensureAffiliateEarnings(order);
     }
   } catch (error) {
     if (checkoutSession) await checkoutSession.endSession();

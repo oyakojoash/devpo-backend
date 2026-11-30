@@ -4,6 +4,8 @@ const Order = require('../models/Order');
 const MerchantProduct = require('../models/MerchantProduct');
 const { protectMerchant } = require('../middleware/protectMerchant');
 const { notifyCustomer } = require('../services/orderNotifications');
+const { makeEarningsAvailable, voidAffiliateEarnings } = require('../services/orderFinancialService');
+const { merchantFinancialSummary } = require('../services/financialReportingService');
 
 const router = express.Router();
 const transitions = {
@@ -11,6 +13,15 @@ const transitions = {
   processing: ['dispatched'],
   dispatched: ['delivered'],
 };
+
+router.get('/financials', protectMerchant, async (req, res) => {
+  try {
+    const summary = await merchantFinancialSummary(req.merchant._id, req.query);
+    return res.json({ financials: summary });
+  } catch (error) {
+    return res.status(error.status || 500).json({ message: error.status ? error.message : 'Failed to load merchant financial summary' });
+  }
+});
 
 router.get('/', protectMerchant, async (req, res) => {
   try {
@@ -51,6 +62,7 @@ router.patch('/:orderId/decision', protectMerchant, async (req, res) => {
             { $set: { [stockPath]: { $add: [`$${stockPath}`, line.quantity] }, status: { $cond: [{ $eq: [{ $add: [`$${stockPath}`, line.quantity] }, 0] }, '$status', { $cond: [{ $eq: ['$status', 'out of stock'] }, 'active', '$status'] }] } } },
           ], { session });
         }
+        await voidAffiliateEarnings(order._id, req.merchant._id, { session });
       }
       order.markModified('products');
       order.markModified('merchantGroups');
@@ -106,15 +118,24 @@ router.patch('/:orderId/payment-instructions', protectMerchant, async (req, res)
 });
 
 router.patch('/:orderId/payment-received', protectMerchant, async (req, res) => {
-  const order = await Order.findOne({ _id: req.params.orderId, merchantGroups: { $elemMatch: { merchant: req.merchant._id, paymentSentAt: { $exists: true }, paymentReceivedAt: { $exists: false } } } });
-  if (!order) return res.status(409).json({ message: 'Payment Sent has not been recorded or payment is already confirmed' });
-  const group = order.merchantGroups.find((item) => String(item.merchant) === String(req.merchant._id));
-  group.paymentReceivedAt = new Date();
-  group.paymentConfirmedAt = new Date();
-  order.statusHistory.push({ status: 'payment_received', actorType: 'merchant', actorId: req.merchant._id, changedAt: group.paymentReceivedAt });
-  await order.save();
-  await notifyCustomer(order, 'Payment Received confirmed', `The Merchant confirmed receipt for order ${order._id}.`);
-  return res.json({ order });
+  const session = await mongoose.startSession();
+  let order;
+  try {
+    await session.withTransaction(async () => {
+      order = await Order.findOne({ _id: req.params.orderId, merchantGroups: { $elemMatch: { merchant: req.merchant._id, paymentSentAt: { $exists: true }, paymentReceivedAt: { $exists: false } } } }).session(session);
+      if (!order) return;
+      const group = order.merchantGroups.find((item) => String(item.merchant) === String(req.merchant._id));
+      group.paymentReceivedAt = new Date();
+      group.paymentConfirmedAt = group.paymentReceivedAt;
+      order.statusHistory.push({ status: 'payment_received', actorType: 'merchant', actorId: req.merchant._id, changedAt: group.paymentReceivedAt });
+      await order.save({ session });
+      await makeEarningsAvailable(order._id, req.merchant._id, { now: group.paymentReceivedAt, session });
+    });
+    if (!order) return res.status(409).json({ message: 'Payment Sent has not been recorded or payment is already confirmed' });
+    await notifyCustomer(order, 'Payment Received confirmed', `The Merchant confirmed receipt for order ${order._id}.`);
+    return res.json({ order });
+  } catch (_error) { return res.status(500).json({ message: 'Failed to confirm payment' }); }
+  finally { await session.endSession(); }
 });
 
 module.exports = router;

@@ -142,5 +142,20 @@ async function activatePaidPlanAfterVerifiedPayment(paymentId, { SubscriptionMod
   } finally { if (!providedSession) await session.endSession(); }
 }
 
+async function transitionPendingPayment(paymentId, status, { PaymentModel = SubscriptionPayment, now = new Date() } = {}) {
+  if (!['failed', 'expired'].includes(status)) throw makeError('Invalid payment transition', 400);
+  const field = status === 'failed' ? 'failedAt' : 'expiredAt';
+  const payment = await PaymentModel.findOneAndUpdate(
+    { _id: paymentId, status: 'pending' },
+    { $set: { status, [field]: now } },
+    { new: true, runValidators: true },
+  );
+  if (payment) return payment;
+  const existing = await PaymentModel.findById(paymentId);
+  if (existing?.status === status) return existing;
+  if (!existing) throw makeError('Subscription payment not found', 404);
+  throw makeError(`Payment cannot transition from ${existing.status} to ${status}`);
+}
+
 module.exports = { PERIOD_MS, PLANS, snapshot, getEffectiveSubscription, requestUpgrade, scheduleDowngrade,
-  requestRenewal, cancelDowngrade, cancelRenewal, activatePaidPlanAfterVerifiedPayment, applyEffectiveState };
+  requestRenewal, cancelDowngrade, cancelRenewal, activatePaidPlanAfterVerifiedPayment, transitionPendingPayment, applyEffectiveState };

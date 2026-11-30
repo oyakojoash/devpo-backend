@@ -2,6 +2,7 @@ const Order = require('../models/Order');
 const mongoose = require('mongoose');
 const MerchantProduct = require('../models/MerchantProduct');
 const { notifyMerchants, notifyVendors } = require('../services/orderNotifications');
+const { voidAffiliateEarnings } = require('../services/orderFinancialService');
 
 exports.getUserOrders = async (req, res) => {
   try {
@@ -59,6 +60,9 @@ exports.cancelOrder = async (req, res) => {
             { session },
           );
         }
+      }
+      for (const group of current.merchantGroups) {
+        await voidAffiliateEarnings(current._id, group.merchant, { session });
       }
       current.status = 'cancelled';
       current.statusHistory.push({ status: 'cancelled', actorType: 'customer', actorId: req.user._id, changedAt: new Date() });
