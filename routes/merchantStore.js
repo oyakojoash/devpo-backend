@@ -5,104 +5,114 @@ const Merchant = require('../models/Merchant');
 const Vendor = require('../models/Vendor');
 const { protectMerchant } = require('../middleware/protectMerchant');
 
-const ALLOWED_FIELDS = new Set([
-  'name', 'logo', 'description', 'businessName', 'contactEmail', 'contactPhone', 'address',
-]);
-const REQUIRED_FIELDS = ['name', 'logo', 'description'];
-const OPTIONAL_FIELDS = ['businessName', 'contactEmail', 'contactPhone', 'address'];
 const RESERVATION_LEASE_MS = 2 * 60 * 1000;
-const storeApplicationLimiter = rateLimit({
+const storeProvisioningLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
-  limit: 5,
+  limit: 10,
   standardHeaders: true,
   legacyHeaders: false,
 });
 
-function validateStoreApplication(body) {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'Invalid store application';
-  if (Object.keys(body).some((field) => !ALLOWED_FIELDS.has(field))) return 'Store application contains unsupported fields';
-  for (const field of REQUIRED_FIELDS) {
-    if (typeof body[field] !== 'string' || !body[field].trim()) return `A valid ${field} is required`;
+const linkedVendor = async (VendorModel, merchantId) => {
+  const rows = await VendorModel.find({ merchantId }).select('_id id name logo description approvalStatus status settings').lean();
+  if (rows.length > 1) throw Object.assign(new Error('Multiple stores are associated with this merchant'), { code: 'MULTIPLE_LINKED_STORES' });
+  return rows[0] || null;
+};
+
+async function ensureMerchantStore({
+  MerchantModel = Merchant,
+  VendorModel = Vendor,
+  merchant,
+  randomUUID = crypto.randomUUID,
+  now = () => new Date(),
+}) {
+  const merchantId = merchant?._id;
+  if (!merchantId) throw Object.assign(new Error('Merchant not authenticated'), { code: 'UNAUTHENTICATED' });
+
+  const existing = await linkedVendor(VendorModel, merchantId);
+  if (existing) return { vendor: existing, created: false };
+
+  const lockToken = randomUUID();
+  const currentTime = now();
+  const reservation = await MerchantModel.findOneAndUpdate(
+    {
+      _id: merchantId,
+      $or: [
+        { vendorApplicationReservation: { $exists: false } },
+        { 'vendorApplicationReservation.expiresAt': { $lte: currentTime } },
+      ],
+    },
+    { $set: { vendorApplicationReservation: { token: lockToken, expiresAt: new Date(currentTime.getTime() + RESERVATION_LEASE_MS) } } },
+    { new: true },
+  ).select('_id');
+
+  if (!reservation) {
+    const recovered = await linkedVendor(VendorModel, merchantId);
+    if (recovered) return { vendor: recovered, created: false };
+    throw Object.assign(new Error('Store provisioning is already in progress'), { code: 'PROVISIONING_IN_PROGRESS' });
   }
-  for (const field of OPTIONAL_FIELDS) {
-    if (body[field] !== undefined && typeof body[field] !== 'string') return `Invalid ${field}`;
+
+  try {
+    const recovered = await linkedVendor(VendorModel, merchantId);
+    if (recovered) return { vendor: recovered, created: false };
+
+    const details = typeof merchant.toObject === 'function' ? merchant.toObject() : merchant;
+    const data = {
+      id: `merchant-store-${merchantId}`,
+      merchantId,
+      name: details.name,
+      logo: details.profileImage || '',
+      description: `${details.name} storefront`,
+      businessName: details.name,
+      contactEmail: details.email,
+      contactPhone: details.phone,
+      approvalStatus: 'approved',
+      status: 'active',
+      settings: { store: { visible: true } },
+    };
+    try {
+      const vendor = await VendorModel.create(data);
+      return { vendor, created: true };
+    } catch (error) {
+      // A retry after an insert with a lost response, or another provisioner
+      // winning an insert race, reuses the linked record.
+      if (error?.code === 11000) {
+        const raced = await linkedVendor(VendorModel, merchantId);
+        if (raced) return { vendor: raced, created: false };
+      }
+      throw error;
+    }
+  } finally {
+    try {
+      await MerchantModel.updateOne(
+        { _id: merchantId, 'vendorApplicationReservation.token': lockToken },
+        { $unset: { vendorApplicationReservation: 1 } },
+      );
+    } catch (_error) {
+      // A linked Vendor is authoritative on retry; the reservation expires
+      // automatically if cleanup cannot reach MongoDB.
+    }
   }
-  return null;
 }
 
 function createMerchantStoreRouter({
   MerchantModel = Merchant,
   VendorModel = Vendor,
   protect = protectMerchant,
-  rateLimitMiddleware = storeApplicationLimiter,
+  rateLimitMiddleware = storeProvisioningLimiter,
   randomUUID = crypto.randomUUID,
+  now = () => new Date(),
   logger = console,
 } = {}) {
   const router = express.Router();
 
+  // Kept at the existing route so authenticated clients can provision legacy
+  // merchant accounts without an application form. Calling it repeatedly is safe.
   router.post('/', protect, rateLimitMiddleware, async (req, res) => {
-    const validationError = validateStoreApplication(req.body);
-    if (validationError) return res.status(400).json({ message: validationError });
-
-    const merchantId = req.merchant?._id;
-    if (!merchantId) return res.status(401).json({ message: 'Merchant not authenticated' });
-
-    let lockToken;
-    let lockAcquired = false;
     try {
-      const existingVendors = await VendorModel.find({ merchantId }).select('_id').lean();
-      if (existingVendors.length > 0) {
-        return res.status(409).json({ message: 'This merchant account already has an associated store' });
-      }
-
-      lockToken = randomUUID();
-      const now = new Date();
-      const reservation = await MerchantModel.findOneAndUpdate(
-        {
-          _id: merchantId,
-          $or: [
-            { vendorApplicationReservation: { $exists: false } },
-            { 'vendorApplicationReservation.expiresAt': { $lte: now } },
-          ],
-        },
-        { $set: { vendorApplicationReservation: { token: lockToken, expiresAt: new Date(now.getTime() + RESERVATION_LEASE_MS) } } },
-        { new: true },
-      ).select('_id');
-      if (!reservation) {
-        return res.status(409).json({ message: 'A store application is already in progress for this merchant' });
-      }
-      lockAcquired = true;
-
-      // Recheck after acquiring the per-Merchant atomic reservation. This also
-      // catches a link written by another authorized process during the first read.
-      const linkedVendor = await VendorModel.find({ merchantId }).select('_id').lean();
-      if (linkedVendor.length > 0) {
-        return res.status(409).json({ message: 'This merchant account already has an associated store' });
-      }
-
-      const application = {
-        // Vendor.id is already unique. A stable merchant-specific value makes
-        // retries after a successful insert safe even if cleanup or the HTTP
-        // response failed, and closes the expired-lease overlap race.
-        id: `merchant-store-${merchantId}`,
-        merchantId,
-        name: req.body.name.trim(),
-        logo: req.body.logo.trim(),
-        description: req.body.description.trim(),
-        approvalStatus: 'pending',
-        status: 'suspended',
-      };
-      const merchantPreferences = await MerchantModel.findById(merchantId).select('settings.privacy.profileVisible').lean();
-      if (merchantPreferences?.settings?.privacy?.profileVisible === false) {
-        application.settings = { store: { visible: false } };
-      }
-      for (const field of OPTIONAL_FIELDS) {
-        if (req.body[field] !== undefined) application[field] = req.body[field].trim();
-      }
-
-      const vendor = await VendorModel.create(application);
-      return res.status(201).json({
-        message: 'Store application submitted',
+      const result = await ensureMerchantStore({ MerchantModel, VendorModel, merchant: req.merchant, randomUUID, now });
+      const { vendor } = result;
+      return res.status(result.created ? 201 : 200).json({
         vendor: {
           id: vendor.id,
           name: vendor.name,
@@ -113,27 +123,15 @@ function createMerchantStoreRouter({
         },
       });
     } catch (error) {
-      logger.error('Merchant store application failed', { name: error?.name || 'Error', code: error?.code || 'UNSPECIFIED' });
-      return res.status(500).json({ message: 'Failed to submit store application' });
-    } finally {
-      if (lockAcquired) {
-        try {
-          await MerchantModel.updateOne(
-            { _id: merchantId, 'vendorApplicationReservation.token': lockToken },
-            { $unset: { vendorApplicationReservation: 1 } },
-          );
-        } catch (error) {
-          // A saved Vendor still blocks a second application; this log signals
-          // that an orphaned reservation needs operational attention.
-          logger.error('Merchant store application lock release failed', {
-            name: error?.name || 'Error', code: error?.code || 'UNSPECIFIED',
-          });
-        }
-      }
+      if (error?.code === 'UNAUTHENTICATED') return res.status(401).json({ message: 'Merchant not authenticated' });
+      if (error?.code === 'MULTIPLE_LINKED_STORES') return res.status(409).json({ message: error.message });
+      if (error?.code === 'PROVISIONING_IN_PROGRESS') return res.status(409).json({ message: 'Store provisioning is already in progress' });
+      logger.error('Merchant storefront provisioning failed', { name: error?.name || 'Error', code: error?.code || 'UNSPECIFIED' });
+      return res.status(500).json({ message: 'Failed to provision storefront' });
     }
   });
 
   return router;
 }
 
-module.exports = { createMerchantStoreRouter, validateStoreApplication };
+module.exports = { createMerchantStoreRouter, ensureMerchantStore };

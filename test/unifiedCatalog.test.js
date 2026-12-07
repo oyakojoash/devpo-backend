@@ -2,6 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const Product = require('../models/Product');
 const Vendor = require('../models/Vendor');
+const Merchant = require('../models/Merchant');
 const MerchantProduct = require('../models/MerchantProduct');
 const router = require('../routes/products');
 
@@ -48,7 +49,9 @@ test('unified public catalog retains legacy IDs and exposes only unambiguous eli
   const originals = {
     productCount: Product.countDocuments, productFind: Product.find, productFindById: Product.findById,
     vendorFind: Vendor.find, vendorExists: Vendor.exists,
+    merchantFindOwners: Merchant.find, merchantFindById: Merchant.findById,
     merchantCount: MerchantProduct.countDocuments, merchantFind: MerchantProduct.find, merchantFindOne: MerchantProduct.findOne,
+    merchantDistinct: MerchantProduct.distinct,
   };
   const vendor = { id: 'public-store', name: 'Public store', logo: '/images/logo.png', merchantId: MERCHANT_OWNER };
   const merchantProduct = {
@@ -64,6 +67,9 @@ test('unified public catalog retains legacy IDs and exposes only unambiguous eli
   Vendor.find = (filter) => filter?.merchantId
     ? { select() { return this; }, lean: async () => vendors }
     : { distinct: async () => ['public-store'] };
+  Merchant.find = () => ({ select() { return this; }, lean: async () => [{ _id: MERCHANT_OWNER, name: 'Merchant owner' }] });
+  Merchant.findById = () => ({ select() { return this; }, lean: async () => ({ _id: MERCHANT_OWNER, name: 'Merchant owner' }) });
+  MerchantProduct.distinct = async () => [MERCHANT_OWNER];
   Vendor.exists = async () => ({ _id: 'vendor-record' });
   MerchantProduct.countDocuments = async (filter) => { merchantFilter = filter; return 1; };
   MerchantProduct.find = () => makeQuery([merchantProduct]);
@@ -78,9 +84,12 @@ test('unified public catalog retains legacy IDs and exposes only unambiguous eli
     Product.findById = originals.productFindById;
     Vendor.find = originals.vendorFind;
     Vendor.exists = originals.vendorExists;
+    Merchant.find = originals.merchantFindOwners;
+    Merchant.findById = originals.merchantFindById;
     MerchantProduct.countDocuments = originals.merchantCount;
     MerchantProduct.find = originals.merchantFind;
     MerchantProduct.findOne = originals.merchantFindOne;
+    MerchantProduct.distinct = originals.merchantDistinct;
   });
 
   const listed = await call('get', '/', request({ query: { limit: '20' } }));
@@ -113,23 +122,29 @@ test('unified public catalog retains legacy IDs and exposes only unambiguous eli
 test('catalog category, store, search, and pagination filters stay bounded and source scoped', async (t) => {
   const originals = {
     productCount: Product.countDocuments, productFind: Product.find, vendorFind: Vendor.find,
+    merchantFindOwners: Merchant.find,
     merchantCount: MerchantProduct.countDocuments, merchantFind: MerchantProduct.find,
+    merchantDistinct: MerchantProduct.distinct,
   };
   let legacyFilter;
   let merchantFilter;
   Product.countDocuments = async (filter) => { legacyFilter = filter; return 0; };
   Product.find = (filter) => { legacyFilter = filter; return makeQuery([]); };
-  Vendor.find = (filter) => filter?.merchantId
+  Vendor.find = (filter) => filter?.merchantId?.$in
     ? { select() { return this; }, lean: async () => [{ id: 'store-a', name: 'A', merchantId: MERCHANT_OWNER }] }
     : { distinct: async () => ['store-a'] };
+  Merchant.find = () => ({ select() { return this; }, lean: async () => [{ _id: MERCHANT_OWNER, name: 'Merchant owner' }] });
+  MerchantProduct.distinct = async () => [MERCHANT_OWNER];
   MerchantProduct.countDocuments = async (filter) => { merchantFilter = filter; return 0; };
   MerchantProduct.find = () => makeQuery([]);
   t.after(() => {
     Product.countDocuments = originals.productCount;
     Product.find = originals.productFind;
     Vendor.find = originals.vendorFind;
+    Merchant.find = originals.merchantFindOwners;
     MerchantProduct.countDocuments = originals.merchantCount;
     MerchantProduct.find = originals.merchantFind;
+    MerchantProduct.distinct = originals.merchantDistinct;
   });
 
   const res = await call('get', '/', request({ query: { search: 'headphones', category: 'Audio', storeId: 'store-a', page: '2', limit: '10' } }));

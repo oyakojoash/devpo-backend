@@ -4,6 +4,7 @@ const AffiliateReferral = require('../models/AffiliateReferral');
 const AffiliatePromotion = require('../models/AffiliatePromotion');
 const MerchantProduct = require('../models/MerchantProduct');
 const Affiliate = require('../models/Affiliate');
+const AffiliateAttributionEvent = require('../models/AffiliateAttributionEvent');
 
 const ATTRIBUTION_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -13,6 +14,7 @@ async function recordReferralAttribution(customerId, referralCode, {
   PromotionModel = AffiliatePromotion,
   ProductModel = MerchantProduct,
   AffiliateModel = Affiliate,
+  AttributionEventModel = AffiliateAttributionEvent,
   now = new Date(),
 } = {}) {
   if (!mongoose.isObjectIdOrHexString(customerId) || typeof referralCode !== 'string' || !/^P-[A-Za-z0-9_-]{16}$/.test(referralCode)) {
@@ -32,6 +34,7 @@ async function recordReferralAttribution(customerId, referralCode, {
     throw Object.assign(new Error('Referral is not eligible for this product'), { status: 409 });
   }
   const expiresAt = new Date(now.getTime() + ATTRIBUTION_WINDOW_MS);
+  const previous = await AttributionModel.findOne({ customer: customerId, product: product._id }).lean();
   const update = {
     $set: { merchant: product.merchant, affiliate: referral.affiliate, referral: referral._id, recordedAt: now, expiresAt },
     $setOnInsert: { customer: customerId, product: product._id },
@@ -42,10 +45,17 @@ async function recordReferralAttribution(customerId, referralCode, {
       { customer: customerId, product: product._id }, update,
       { upsert: true, new: true, runValidators: true },
     ).lean();
+    await AttributionEventModel.create({ affiliate: referral.affiliate, referral: referral._id,
+      promotion: promotion._id, product: product._id, customer: customerId,
+      action: previous && String(previous.referral) !== String(referral._id) ? 'replaced' : 'attributed', occurredAt: now });
     return attribution;
   } catch (error) {
     if (error.code !== 11000) throw error;
-    return AttributionModel.findOneAndUpdate({ customer: customerId, product: product._id }, update, { new: true, runValidators: true }).lean();
+    const attribution = await AttributionModel.findOneAndUpdate({ customer: customerId, product: product._id }, update, { new: true, runValidators: true }).lean();
+    await AttributionEventModel.create({ affiliate: referral.affiliate, referral: referral._id,
+      promotion: promotion._id, product: product._id, customer: customerId,
+      action: previous && String(previous.referral) !== String(referral._id) ? 'replaced' : 'attributed', occurredAt: now });
+    return attribution;
   }
 }
 

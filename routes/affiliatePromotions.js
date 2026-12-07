@@ -31,28 +31,43 @@ function availableProductFilter(extra = {}) {
   };
 }
 
-async function buildVisibleStoreMap(productRows, MerchantModel, VendorModel) {
+async function buildVisibleStoreMap(productRows, MerchantModel, VendorModel, { allowMissingVendor = false } = {}) {
   const merchantIds = productRows
     ? [...new Set(productRows.map((product) => String(product.merchant)))]
     : null;
   if (merchantIds && !merchantIds.length) return new Map();
-  const [merchants, vendors] = await Promise.all([
+  const vendorFilter = merchantIds
+    ? { merchantId: { $in: merchantIds } }
+    : { merchantId: { $exists: true, $ne: null } };
+  const publicVendorFilter = VendorModel.publicMarketplaceFilter();
+  const [merchants, vendors, publicVendors] = await Promise.all([
     MerchantModel.find(merchantIds ? { _id: { $in: merchantIds } } : {}).select('_id name').lean(),
-    VendorModel.find({ ...(merchantIds ? { merchantId: { $in: merchantIds } } : {}), ...VendorModel.publicMarketplaceFilter() })
-      .select('id name logo merchantId approvalStatus status').lean(),
+    VendorModel.find(vendorFilter).select('id name logo merchantId approvalStatus status').lean(),
+    VendorModel.find({ ...vendorFilter, ...publicVendorFilter }).select('_id id').lean(),
   ]);
   const merchantMap = new Map(merchants.map((merchant) => [String(merchant._id), merchant]));
+  const publicVendorIds = new Set(publicVendors.map((vendor) => String(vendor._id ?? vendor.id)));
   const vendorsByMerchant = new Map();
   for (const vendor of vendors) {
     const key = String(vendor.merchantId);
     vendorsByMerchant.set(key, [...(vendorsByMerchant.get(key) || []), vendor]);
   }
   const visible = new Map();
-  for (const merchantId of (merchantIds || [...vendorsByMerchant.keys()])) {
+  const merchantCandidates = merchantIds || (allowMissingVendor
+    ? [...merchantMap.keys()]
+    : [...vendorsByMerchant.keys()]);
+  for (const merchantId of merchantCandidates) {
     const linked = vendorsByMerchant.get(merchantId) || [];
     const merchant = merchantMap.get(merchantId);
-    // Match the public catalog: only one public Vendor can represent a MerchantProduct.
-    if (merchant && linked.length === 1) visible.set(merchantId, { merchant, vendor: linked[0] });
+    if (!merchant) continue;
+    if (linked.length === 0 && allowMissingVendor) {
+      visible.set(merchantId, {
+        merchant,
+        vendor: { id: `merchant-store-${merchantId}`, name: merchant.name, logo: '' },
+      });
+    } else if (linked.length === 1 && publicVendorIds.has(String(linked[0]._id ?? linked[0].id))) {
+      visible.set(merchantId, { merchant, vendor: linked[0] });
+    }
   }
   return visible;
 }
@@ -100,7 +115,7 @@ function createAffiliatePromotionsRouter({
     const category = req.query.category ?? '';
     if (search.length > 100 || category.length > 100) return res.status(400).json({ message: 'Invalid catalog query' });
 
-    const stores = await buildVisibleStoreMap(null, MerchantModel, VendorModel);
+    const stores = await buildVisibleStoreMap(null, MerchantModel, VendorModel, { allowMissingVendor: true });
     const merchantIds = [...stores.keys()];
     if (!merchantIds.length) return res.json({ items: [], pagination: { page, limit, total: 0, pages: 0 } });
     const extraFilter = { merchant: { $in: merchantIds } };
@@ -154,7 +169,7 @@ function createAffiliatePromotionsRouter({
     const productId = new mongoose.Types.ObjectId(req.body.productId);
     const product = await MerchantProductModel.findOne(availableProductFilter({ _id: productId })).lean();
     if (!product) return res.status(409).json({ message: 'Product is not eligible for affiliate promotion' });
-    const stores = await buildVisibleStoreMap([product], MerchantModel, VendorModel);
+    const stores = await buildVisibleStoreMap([product], MerchantModel, VendorModel, { allowMissingVendor: true });
     const store = stores.get(String(product.merchant));
     if (!store) return res.status(409).json({ message: 'Product is not eligible for affiliate promotion' });
 
@@ -169,7 +184,7 @@ function createAffiliatePromotionsRouter({
       // Recheck after insert to close the disable/join race. A concurrent disable
       // either sees this membership in its withdrawal update or this check withdraws it.
       const stillEligible = await MerchantProductModel.findOne(availableProductFilter({ _id: product._id })).select('_id').lean();
-      const currentStores = stillEligible ? await buildVisibleStoreMap([product], MerchantModel, VendorModel) : new Map();
+      const currentStores = stillEligible ? await buildVisibleStoreMap([product], MerchantModel, VendorModel, { allowMissingVendor: true }) : new Map();
       if (!stillEligible || !currentStores.has(String(product.merchant))) {
         await AffiliatePromotionModel.updateOne(
           { _id: membership._id, status: 'active' },

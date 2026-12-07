@@ -5,6 +5,7 @@ const router = express.Router();
 const Product = require('../models/Product');
 const Vendor = require('../models/Vendor');
 const MerchantProduct = require('../models/MerchantProduct');
+const Merchant = require('../models/Merchant');
 const { body, validationResult } = require('express-validator');
 const rateLimit = require('express-rate-limit');
 const asyncHandler = require('express-async-handler');
@@ -92,6 +93,12 @@ const publicMerchantProduct = (product, vendor) => {
   };
 };
 
+const fallbackMerchantStore = (merchant) => ({
+  id: `merchant-store-${merchant._id}`,
+  name: merchant.name,
+  logo: '',
+});
+
 const publicProductFilter = (rawSearch, field = 'name') => rawSearch
   ? { [field]: { $regex: escapedRegex(rawSearch), $options: 'i' } }
   : {};
@@ -156,43 +163,49 @@ router.get('/', adminProductRead, asyncHandler(async (req, res) => {
   };
   const legacyTotal = await Product.countDocuments(filter);
   let merchantTotal = 0;
-  let merchantProducts = [];
   let merchantFilter = null;
-  let eligibleVendorByMerchant = new Map();
-  if (!req.admin && visibleVendorIds?.length) {
-    const linkedVendors = await Vendor.find({
-      merchantId: { $exists: true, $ne: null },
-    }).select('id name logo merchantId approvalStatus status').lean();
-    const visibleVendorIdSet = new Set(visibleVendorIds.map(String));
-
-    // MerchantProduct has no store reference. A Merchant linked to exactly one
-    // public Vendor is unambiguous; multiple eligible stores remain hidden.
+  let storeByMerchant = new Map();
+  if (!req.admin) {
+    const productFilter = {
+      model: 'retail',
+      status: 'active',
+      archivedAt: null,
+      'retail.stock': { $gt: 0 },
+      ...publicProductFilter(rawSearch),
+      ...(rawCategory ? { category: rawCategory } : {}),
+    };
+    const candidateIds = await MerchantProduct.distinct('merchant', productFilter);
+    const merchants = candidateIds.length
+      ? await Merchant.find({ _id: { $in: candidateIds } }).select('_id name').lean()
+      : [];
+    const merchantIds = merchants.map((merchant) => String(merchant._id));
+    const linkedVendors = merchantIds.length
+      ? await Vendor.find({ merchantId: { $in: merchantIds } })
+        .select('id name logo merchantId approvalStatus status settings.store.visible').lean()
+      : [];
     const vendorsByMerchant = new Map();
     for (const vendor of linkedVendors) {
-      const merchantId = String(vendor.merchantId);
-      vendorsByMerchant.set(merchantId, [...(vendorsByMerchant.get(merchantId) || []), vendor]);
+      const id = String(vendor.merchantId);
+      vendorsByMerchant.set(id, [...(vendorsByMerchant.get(id) || []), vendor]);
     }
-    eligibleVendorByMerchant = new Map(
-      [...vendorsByMerchant.entries()].filter(([, vendors]) =>
-        vendors.length === 1 && visibleVendorIdSet.has(String(vendors[0].id)))
-        .map(([merchantId, vendors]) => [merchantId, vendors[0]]),
-    );
-    if (storeId) {
-      for (const [merchantId, vendor] of eligibleVendorByMerchant) {
-        if (vendor.id !== storeId) eligibleVendorByMerchant.delete(merchantId);
+    const visibleVendorIdSet = new Set((visibleVendorIds || []).map(String));
+    for (const merchant of merchants) {
+      const id = String(merchant._id);
+      const vendors = vendorsByMerchant.get(id) || [];
+      let store;
+      if (vendors.length === 0) {
+        // Merchant ownership is sufficient when no storefront record exists.
+        store = fallbackMerchantStore(merchant);
+      } else if (vendors.length === 1 && visibleVendorIdSet.has(String(vendors[0].id))) {
+        store = vendors[0];
       }
+      // Existing hidden, suspended, unapproved, or ambiguous storefronts do
+      // not become public through this fallback.
+      if (store && (!storeId || String(store.id) === storeId)) storeByMerchant.set(id, store);
     }
-    const merchantIds = [...eligibleVendorByMerchant.keys()];
-    if (merchantIds.length) {
-      merchantFilter = {
-        merchant: { $in: merchantIds },
-        model: 'retail',
-        status: 'active',
-        archivedAt: null,
-        'retail.stock': { $gt: 0 },
-        ...publicProductFilter(rawSearch),
-        ...(rawCategory ? { category: rawCategory } : {}),
-      };
+    const eligibleMerchantIds = [...storeByMerchant.keys()];
+    if (eligibleMerchantIds.length) {
+      merchantFilter = { ...productFilter, merchant: { $in: eligibleMerchantIds } };
       merchantTotal = await MerchantProduct.countDocuments(merchantFilter);
     }
   }
@@ -219,7 +232,7 @@ router.get('/', adminProductRead, asyncHandler(async (req, res) => {
     const publicLegacyRows = legacyRows.map(publicLegacyProduct);
     const publicMerchantRows = merchantRows.map((product) => publicMerchantProduct(
       product,
-      eligibleVendorByMerchant.get(String(product.merchant)),
+      storeByMerchant.get(String(product.merchant)),
     ));
     pageProducts = interleavePage(
       publicLegacyRows, publicMerchantRows, pageOffset, pageLength, legacyTotal, merchantTotal,
@@ -236,12 +249,17 @@ router.get('/:id', adminProductRead, asyncHandler(async (req, res) => {
       _id: merchantMatch[1], model: 'retail', status: 'active', archivedAt: null, 'retail.stock': { $gt: 0 },
     }).select('name description category model status currency images retail merchant createdAt').lean();
     if (!product) return res.status(404).json({ message: 'Product not found' });
+    const merchant = await Merchant.findById(product.merchant).select('_id name').lean();
+    if (!merchant) return res.status(404).json({ message: 'Product not found' });
     const vendors = await Vendor.find({ merchantId: product.merchant })
       .select('id name logo merchantId').lean();
-    if (vendors.length !== 1 || !await Vendor.exists({
+    let store;
+    if (vendors.length === 0) store = fallbackMerchantStore(merchant);
+    else if (vendors.length === 1 && await Vendor.exists({
       ...Vendor.publicMarketplaceFilter(), id: vendors[0].id,
-    })) return res.status(404).json({ message: 'Product not found' });
-    return res.json(publicMerchantProduct(product, vendors[0]));
+    })) store = vendors[0];
+    if (!store) return res.status(404).json({ message: 'Product not found' });
+    return res.json(publicMerchantProduct(product, store));
   }
   if (!/^[0-9a-fA-F]{24}$/.test(req.params.id)) return res.status(400).json({ message: 'Invalid product ID' });
   const product = await Product.findById(req.params.id).lean();

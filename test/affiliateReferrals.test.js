@@ -17,9 +17,9 @@ function response() {
   };
 }
 
-async function callRoute(router, routePath, req) {
-  const route = router.stack.find((layer) => layer.route?.path === routePath && layer.route.methods.post)?.route;
-  assert.ok(route, `Expected POST ${routePath}`);
+async function callRoute(router, routePath, req, method = 'post') {
+  const route = router.stack.find((layer) => layer.route?.path === routePath && layer.route.methods[method])?.route;
+  assert.ok(route, `Expected ${method.toUpperCase()} ${routePath}`);
   const res = response();
   const handlers = route.stack.map((layer) => layer.handle);
   let forwardedError;
@@ -39,8 +39,44 @@ async function callRoute(router, routePath, req) {
   return res;
 }
 
-function makeHarness({ affiliateId = AFFILIATE_A, promotion = { _id: PROMOTION_ID, affiliate: AFFILIATE_A, product: PRODUCT_ID }, serviceOverrides = {} } = {}) {
+test('public referral resolution returns only product ID for eligible records', async () => {
+  const referral = { referralCode: 'P-abcdefghijklmnop', status: 'active', affiliate: AFFILIATE_A, affiliatePromotion: PROMOTION_ID, product: PRODUCT_ID };
+  const router = createAffiliateReferralsRouter({
+    AffiliateReferralModel: { findOne: (filter) => ({ lean: async () => filter.referralCode === referral.referralCode && filter.status === 'active' ? referral : null }) },
+    AffiliatePromotionModel: { findOne: () => ({ lean: async () => ({ _id: PROMOTION_ID, affiliate: AFFILIATE_A, product: PRODUCT_ID, status: 'active' }) }) },
+    AffiliateModel: { findOne: () => ({ lean: async () => ({ _id: AFFILIATE_A }) }) },
+    MerchantProductModel: { findOne: () => ({ lean: async () => ({ _id: PRODUCT_ID, model: 'retail', affiliatePromotionEnabled: true, retail: { stock: 5 } }) }) },
+  });
+  const result = await callRoute(router, '/:code', { params: { code: referral.referralCode } }, 'get');
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(result.body, { productId: `mp_${PRODUCT_ID}` });
+});
+
+test('public referral resolution rejects malformed, inactive, and unavailable records safely', async () => {
+  const router = createAffiliateReferralsRouter({
+    AffiliateReferralModel: { findOne: () => ({ lean: async () => null }) },
+  });
+  const malformed = await callRoute(router, '/:code', { params: { code: 'bad' } }, 'get');
+  assert.equal(malformed.statusCode, 404);
+  const inactive = await callRoute(router, '/:code', { params: { code: 'P-abcdefghijklmnop' } }, 'get');
+  assert.equal(inactive.statusCode, 404);
+  assert.deepEqual(inactive.body, { message: 'Referral link is invalid or unavailable' });
+
+  const activeReferral = { referralCode: 'P-abcdefghijklmnop', status: 'active', affiliate: AFFILIATE_A, affiliatePromotion: PROMOTION_ID, product: PRODUCT_ID };
+  const unavailableRouter = createAffiliateReferralsRouter({
+    AffiliateReferralModel: { findOne: () => ({ lean: async () => activeReferral }) },
+    AffiliatePromotionModel: { findOne: () => ({ lean: async () => ({ _id: PROMOTION_ID, affiliate: AFFILIATE_A, product: PRODUCT_ID, status: 'active' }) }) },
+    AffiliateModel: { findOne: () => ({ lean: async () => ({ _id: AFFILIATE_A }) }) },
+    MerchantProductModel: { findOne: () => ({ lean: async () => null }) },
+  });
+  const unavailable = await callRoute(unavailableRouter, '/:code', { params: { code: activeReferral.referralCode } }, 'get');
+  assert.equal(unavailable.statusCode, 404);
+  assert.deepEqual(unavailable.body, { message: 'Referral link is invalid or unavailable' });
+});
+
+function makeHarness({ affiliateId = AFFILIATE_A, promotion = { _id: PROMOTION_ID, affiliate: AFFILIATE_A, product: PRODUCT_ID }, serviceOverrides = {}, MerchantProductModel = {} } = {}) {
   const state = { promotionsRead: 0, productCreateCalls: [], recruitmentCreateCalls: [], productReferrals: [], recruitmentReferrals: [], fallbackLookups: 0 };
+  promotion = { status: 'active', ...promotion };
   const AffiliatePromotionModel = {
     findById(id) {
       state.promotionsRead += 1;
@@ -87,6 +123,7 @@ function makeHarness({ affiliateId = AFFILIATE_A, promotion = { _id: PROMOTION_I
     AffiliatePromotionModel,
     AffiliateReferralModel,
     AffiliateRecruitmentReferralModel,
+    MerchantProductModel,
     protect(req, _res, next) { req.affiliate = { _id: affiliateId }; next(); },
     ...serviceOverrides,
   });
@@ -120,6 +157,24 @@ test('product referral creation uses authenticated affiliate and promotion-owned
   assert.equal(Object.hasOwn(result.body.referral, 'affiliate'), false);
 });
 
+test('retrieves a saved referral and code without resolving product display data', async () => {
+  const existing = {
+    _id: new mongoose.Types.ObjectId(), affiliate: AFFILIATE_A, affiliatePromotion: PROMOTION_ID,
+    product: PRODUCT_ID, referralCode: 'P-abcdefghijklmnop', status: 'active',
+  };
+  const harness = makeHarness({ MerchantProductModel: {
+    findOne() { assert.fail('referral retrieval must not resolve product display data'); },
+  } });
+  harness.state.productReferrals.push(existing);
+  const result = await callRoute(harness.router, '/', harness.request({ promotionId: String(PROMOTION_ID) }));
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(result.body.referral, {
+    id: String(existing._id), referralCode: existing.referralCode,
+    promotionId: String(PROMOTION_ID), productId: String(PRODUCT_ID), status: 'active',
+  });
+  assert.equal(harness.state.productCreateCalls.length, 0);
+});
+
 test('client-supplied affiliate or product ownership fields are rejected', async () => {
   const harness = makeHarness();
   const result = await callRoute(harness.router, '/', harness.request({
@@ -148,6 +203,14 @@ test('product referrals reject another affiliate promotion, invalid IDs, and mis
   assert.equal(missing.state.productCreateCalls.length, 0);
 });
 
+test('product referrals reject inactive memberships', async () => {
+  const inactive = makeHarness({ promotion: { _id: PROMOTION_ID, affiliate: AFFILIATE_A, product: PRODUCT_ID, status: 'withdrawn' } });
+  const result = await callRoute(inactive.router, '/', inactive.request({ promotionId: String(PROMOTION_ID) }));
+  assert.equal(result.statusCode, 409);
+  assert.deepEqual(result.body, { message: 'Affiliate promotion is not active' });
+  assert.equal(inactive.state.productCreateCalls.length, 0);
+});
+
 test('repeated product referral requests return one existing referral consistently', async () => {
   const harness = makeHarness();
   const results = await Promise.all([
@@ -160,6 +223,21 @@ test('repeated product referral requests return one existing referral consistent
   assert.equal(harness.state.productCreateCalls.length, 2);
 });
 
+test('concurrent referral creation returns the unique-index winner', async () => {
+  let harness;
+  harness = makeHarness({ serviceOverrides: {
+    async createProductReferralService(data) {
+      const winner = { _id: new mongoose.Types.ObjectId(), referralCode: 'P-bcdefghijklmnopq', status: 'active',
+        affiliate: data.affiliateId, affiliatePromotion: data.affiliatePromotionId, product: data.productId };
+      harness.state.productReferrals.push(winner);
+      throw Object.assign(new Error('duplicate membership'), { code: 11000, keyPattern: { affiliatePromotion: 1 } });
+    },
+  } });
+  const result = await callRoute(harness.router, '/', harness.request({ promotionId: String(PROMOTION_ID) }));
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.referral.referralCode, 'P-bcdefghijklmnopq');
+});
+
 test('unrelated product duplicate-key errors are not treated as idempotent success', async () => {
   const harness = makeHarness({ serviceOverrides: {
     createProductReferralService: async () => {
@@ -169,12 +247,6 @@ test('unrelated product duplicate-key errors are not treated as idempotent succe
       });
     },
   } });
-  harness.state.productReferrals.push({
-    _id: new mongoose.Types.ObjectId(), affiliate: AFFILIATE_A,
-    affiliatePromotion: PROMOTION_ID, product: PRODUCT_ID,
-    referralCode: 'P-abcdefghijklmnop', status: 'active',
-  });
-
   await assert.rejects(
     () => callRoute(harness.router, '/', harness.request({ promotionId: String(PROMOTION_ID) })),
     /private database duplicate details/,
@@ -203,9 +275,8 @@ test('product idempotency accepts only the exact index name when keyPattern is a
   ];
   for (const error of rejectedErrors) {
     const harness = makeHarness({ serviceOverrides: { createProductReferralService: async () => { throw error; } } });
-    harness.state.productReferrals.push({ _id: new mongoose.Types.ObjectId(), affiliate: AFFILIATE_A, affiliatePromotion: PROMOTION_ID, product: PRODUCT_ID, referralCode: 'P-abcdefghijklmnop', status: 'active' });
     await assert.rejects(() => callRoute(harness.router, '/', harness.request({ promotionId: String(PROMOTION_ID) })), (actual) => actual === error);
-    assert.equal(harness.state.fallbackLookups, 0);
+    assert.equal(harness.state.fallbackLookups, 1);
   }
 });
 

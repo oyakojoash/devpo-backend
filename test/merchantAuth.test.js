@@ -14,6 +14,7 @@ const passThrough = (_req, _res, next) => next();
 function createModels({ merchantCreateError, merchantCreateErrors = [], counterInitialized = true, sessionCreateError, deleteError } = {}) {
   const merchants = [];
   const sessions = [];
+  const vendors = [];
   let nextId = 1;
   let counterValue = 0;
   const MerchantModel = {
@@ -49,6 +50,7 @@ function createModels({ merchantCreateError, merchantCreateErrors = [], counterI
       return { select: async () => {
         const merchant = merchants.find((item) => item._id === String(filter._id));
         if (!merchant) return null;
+        if (filter.$or && merchant.vendorApplicationReservation && new Date(merchant.vendorApplicationReservation.expiresAt) > filter.$or[1]['vendorApplicationReservation.expiresAt'].$lte) return null;
         if (merchants.some((item) => item !== merchant && update.$set.email && item.email === update.$set.email)) {
           throw Object.assign(new Error('duplicate email'), { code: 11000, keyPattern: { email: 1 }, keyValue: { email: update.$set.email } });
         }
@@ -56,6 +58,16 @@ function createModels({ merchantCreateError, merchantCreateErrors = [], counterI
         return merchant;
       } };
     },
+    async updateOne(filter, update) {
+      const merchant = merchants.find((item) => item._id === String(filter._id)
+        && item.vendorApplicationReservation?.token === filter['vendorApplicationReservation.token']);
+      if (merchant) delete merchant.vendorApplicationReservation;
+      return { modifiedCount: merchant ? 1 : 0 };
+    },
+  };
+  const VendorModel = {
+    find(filter) { return { select() { return this; }, lean: async () => vendors.filter((vendor) => String(vendor.merchantId) === String(filter.merchantId)) }; },
+    async create(data) { const vendor = { ...data }; vendors.push(vendor); return vendor; },
   };
   const MerchantCounterModel = {
     async allocateNextMerchantId() {
@@ -89,7 +101,7 @@ function createModels({ merchantCreateError, merchantCreateErrors = [], counterI
       }
     },
   };
-  return { MerchantModel, MerchantCounterModel, MerchantSessionModel, merchants, sessions };
+  return { MerchantModel, MerchantCounterModel, MerchantSessionModel, VendorModel, merchants, sessions, vendors };
 }
 
 function response() {
@@ -155,7 +167,7 @@ async function register(router, body) {
   return callRoute(router, '/register', 'post', makeRequest({ body }));
 }
 
-test('registration stores an Argon2id hash and only returns a safe profile', async () => {
+test('registration stores an Argon2id hash and creates an active public storefront', async () => {
   const models = createModels();
   const res = await register(makeRouter(models), {
     name: '  Demo Merchant ', email: ' SHOP@Example.com ', phone: '+1 (202) 555-0134', password: PASS,
@@ -165,6 +177,12 @@ test('registration stores an Argon2id hash and only returns a safe profile', asy
   assert.equal(models.merchants[0].email, 'shop@example.com');
   assert.equal(models.merchants[0].phone, '+12025550134');
   assert.equal(models.merchants[0].merchantId, '00001');
+  assert.equal(models.vendors.length, 1);
+  assert.equal(String(models.vendors[0].merchantId), String(models.merchants[0]._id));
+  assert.equal(models.vendors[0].id, `merchant-store-${models.merchants[0]._id}`);
+  assert.equal(models.vendors[0].approvalStatus, 'approved');
+  assert.equal(models.vendors[0].status, 'active');
+  assert.equal(models.vendors[0].settings.store.visible, true);
   assert.equal(res.body.merchant.merchantId, '00001');
   assert.match(models.merchants[0].passwordHash, /^\$argon2id\$/);
   assert.equal(await argon2.verify(models.merchants[0].passwordHash, PASS), true);
@@ -283,7 +301,7 @@ test('registration maps only email or phone duplicate-key errors to 409', async 
   });
 });
 
-test('session creation failure cleans up the new account and returns a generic server error', async () => {
+test('session creation failure leaves the account and storefront recoverable', async () => {
   const models = createModels({ sessionCreateError: Object.assign(new Error('sensitive database detail'), { code: 'SESSION_WRITE_FAILED' }) });
   const logs = [];
   const res = await register(makeRouter(models, { logger: { error: (...args) => logs.push(args) } }), {
@@ -291,7 +309,8 @@ test('session creation failure cleans up the new account and returns a generic s
   });
   assert.equal(res.statusCode, 500);
   assert.deepEqual(res.body, { message: 'Registration failed' });
-  assert.equal(models.merchants.length, 0);
+  assert.equal(models.merchants.length, 1);
+  assert.equal(models.vendors.length, 1);
   assert.equal(models.sessions.length, 0);
   assert.equal(JSON.stringify(logs).includes('sensitive database detail'), false);
 });
@@ -307,7 +326,7 @@ test('session duplicate-key failure is not reported as a duplicate merchant iden
   });
   assert.equal(res.statusCode, 500);
   assert.deepEqual(res.body, { message: 'Registration failed' });
-  assert.equal(models.merchants.length, 0);
+  assert.equal(models.merchants.length, 1);
 });
 
 test('cleanup failure after session creation failure remains a safe server error', async () => {

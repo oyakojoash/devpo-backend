@@ -97,7 +97,7 @@ function createMerchantSettingsRouter({ MerchantModel = Merchant, VendorModel = 
         return res.json({ section, settings: { ...DEFAULTS[section], ...(updated.settings?.[section] || {}) } });
       }
       const linked = await VendorModel.find({ merchantId: req.merchant._id }).select('_id').lean();
-      if (!linked.length) return res.status(409).json({ message: 'Complete your store application before saving store settings' });
+      if (!linked.length) return res.status(409).json({ message: 'Provision your storefront before saving store settings' });
       if (linked.length > 1) return res.status(409).json({ message: 'Multiple stores are associated with this merchant; settings cannot be saved' });
       for (const field of ['logo', 'banner']) {
         const imagePath = normalized.value[field];

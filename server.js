@@ -19,12 +19,15 @@ const AffiliateEarning = require('./models/AffiliateEarning');
 const AffiliatePayout = require('./models/AffiliatePayout');
 const AffiliateFinancialAccount = require('./models/AffiliateFinancialAccount');
 const OrderRefund = require('./models/OrderRefund');
+const AffiliateReferralClick = require('./models/AffiliateReferralClick');
+const AffiliateAttributionEvent = require('./models/AffiliateAttributionEvent');
 const { ensureOrderIdempotencyIndex } = require('./utils/orderIndexReadiness');
 const { ensureMessagingIndexes } = require('./utils/messagingIndexReadiness');
 const { ensureAffiliatePromotionIndex } = require('./utils/affiliatePromotionIndexReadiness');
 const { ensureAffiliateReferralIndexes } = require('./utils/affiliateReferralIndexReadiness');
 const { ensureSubscriptionIndexes } = require('./utils/subscriptionIndexReadiness');
 const { ensureFinancialIndexes } = require('./utils/financialIndexReadiness');
+const { ensureAffiliateAnalyticsIndexes } = require('./utils/affiliateAnalyticsIndexReadiness');
 
 dotenv.config();
 
@@ -162,6 +165,7 @@ async function start({
   affiliateReferralIndexReadiness,
   subscriptionIndexReadiness,
   financialIndexReadiness,
+  affiliateAnalyticsIndexReadiness,
 } = {}) {
   await dbConnection.connect(process.env.MONGO_URI, { maxPoolSize: 20 });
 
@@ -232,6 +236,16 @@ async function start({
       code: error?.code || 'FINANCIAL_INDEX_NOT_READY',
     });
     throw new Error('Required financial indexes are not ready');
+  }
+
+  try {
+    if (affiliateAnalyticsIndexReadiness) await affiliateAnalyticsIndexReadiness();
+    else if (dbConnection === mongoose) await ensureAffiliateAnalyticsIndexes({ AffiliateReferralClick, AffiliateAttributionEvent });
+  } catch (error) {
+    logger.error('Required affiliate analytics indexes are not ready; HTTP server will not start.', {
+      name: error?.name || 'Error', code: error?.code || 'AFFILIATE_ANALYTICS_INDEX_NOT_READY',
+    });
+    throw new Error('Required affiliate analytics indexes are not ready');
   }
 
   const db = dbConnection.connection.db;

@@ -166,12 +166,19 @@ test('referral attribution validates relationships and records a rolling 30-day 
     findOne() { return query(null); },
     findOneAndUpdate() { return { lean: async () => saved }; },
   };
+  const attributionEvents = [];
+  const AttributionEventModel = { async create(event) { attributionEvents.push(event); return event; } };
   const result = await recordReferralAttribution(customer, 'P-abcdefghijklmnop', {
-    AttributionModel, ReferralModel, PromotionModel, ProductModel, AffiliateModel, now,
+    AttributionModel, ReferralModel, PromotionModel, ProductModel, AffiliateModel, AttributionEventModel, now,
   });
   assert.equal(result.expiresAt.getTime() - now.getTime(), ATTRIBUTION_WINDOW_MS);
   assert.equal(String(result.affiliate), String(affiliate));
-  await assert.rejects(recordReferralAttribution(customer, 'invalid', { AttributionModel, ReferralModel, PromotionModel, ProductModel, AffiliateModel, now }), /Invalid referral code/);
+  assert.equal(attributionEvents.length, 1);
+  assert.equal(attributionEvents[0].action, 'attributed');
+  assert.equal(String(attributionEvents[0].customer), String(customer));
+  assert.equal(attributionEvents[0].email, undefined);
+  await assert.rejects(recordReferralAttribution(customer, 'invalid', { AttributionModel, ReferralModel, PromotionModel, ProductModel, AffiliateModel, AttributionEventModel, now }), /Invalid referral code/);
+  assert.equal(attributionEvents.length, 1);
 });
 
 test('pending subscription payments can become failed or expired only once', async () => {

@@ -24,8 +24,9 @@ function createAffiliateFinancialsRouter({ protect = protectAffiliate, EarningMo
       result.payoutPendingKsh += earning.reservedAmountKsh || 0;
       result.paidKsh += earning.paidAmountKsh || 0;
       result.refundedKsh += earning.refundAmountKsh || 0;
+      result.recoveredKsh += earning.recoveryAppliedKsh || 0;
       return result;
-    }, { pendingKsh: 0, availableKsh: 0, payoutPendingKsh: 0, paidKsh: 0, refundedKsh: 0 });
+    }, { pendingKsh: 0, availableKsh: 0, payoutPendingKsh: 0, paidKsh: 0, refundedKsh: 0, recoveredKsh: 0 });
     summary.recoveryBalanceKsh = account?.recoveryBalanceKsh || 0;
     return res.json({ summary, earnings, payouts });
   }));

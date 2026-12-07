@@ -1,8 +1,9 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const Vendor = require('../models/Vendor');
+const Merchant = require('../models/Merchant');
 const productsRouter = require('../routes/products');
-const { createMerchantStoreRouter, validateStoreApplication } = require('../routes/merchantStore');
+const { createMerchantStoreRouter } = require('../routes/merchantStore');
 
 const MERCHANT_ID = '507f1f77bcf86cd799439041';
 const passThrough = (_req, _res, next) => next();
@@ -28,18 +29,10 @@ async function callRoute(router, path, method, req) {
   return res;
 }
 
-function storeBody(extra = {}) {
-  return {
-    name: '  Test store  ', logo: ' logo.png ', description: '  Store description  ',
-    businessName: '  Test business  ', ...extra,
-  };
-}
-
 function createStoreFixture({ existing = [], reservation, failRelease = false } = {}) {
   const state = { vendors: existing.map((vendor) => ({ ...vendor })), reservation, creates: [], updates: [], failRelease };
   const VendorModel = {
     find(filter) {
-      assert.deepEqual(filter, { merchantId: MERCHANT_ID });
       return { select() { return this; }, lean: async () => state.vendors.filter((vendor) => vendor.merchantId === MERCHANT_ID) };
     },
     async create(data) {
@@ -69,7 +62,7 @@ function createStoreFixture({ existing = [], reservation, failRelease = false } 
 }
 
 function storeRouter(fixture, protect = (req, _res, next) => {
-  req.merchant = { _id: MERCHANT_ID };
+  req.merchant = { _id: MERCHANT_ID, name: 'Test merchant', email: 'merchant@example.com', phone: '+254700000001' };
   next();
 }) {
   let uuid = 0;
@@ -83,65 +76,53 @@ function storeRouter(fixture, protect = (req, _res, next) => {
   });
 }
 
-test('merchant store application uses the authenticated internal ID and existing Vendor application fields', async () => {
+test('authenticated merchant can obtain an immediately public storefront', async () => {
   const fixture = createStoreFixture();
   const router = storeRouter(fixture);
-  const res = await callRoute(router, '/', 'post', { body: storeBody({ merchantId: 'forged' }) });
-
-  assert.equal(res.statusCode, 400);
-  assert.equal(fixture.state.creates.length, 0);
-
-  const valid = await callRoute(router, '/', 'post', { body: storeBody() });
+  const valid = await callRoute(router, '/', 'post', { body: { merchantId: 'forged' } });
   assert.equal(valid.statusCode, 201);
   assert.equal(fixture.state.creates.length, 1);
   assert.equal(fixture.state.creates[0].merchantId, MERCHANT_ID);
-  assert.equal(fixture.state.creates[0].name, 'Test store');
-  assert.equal(fixture.state.creates[0].businessName, 'Test business');
-  assert.equal(fixture.state.creates[0].approvalStatus, 'pending');
-  assert.equal(fixture.state.creates[0].status, 'suspended');
+  assert.equal(fixture.state.creates[0].name, 'Test merchant');
+  assert.equal(fixture.state.creates[0].contactEmail, 'merchant@example.com');
+  assert.equal(fixture.state.creates[0].approvalStatus, 'approved');
+  assert.equal(fixture.state.creates[0].status, 'active');
+  assert.equal(fixture.state.creates[0].settings.store.visible, true);
   assert.equal(fixture.state.creates[0].id, `merchant-store-${MERCHANT_ID}`);
   assert.equal(Object.hasOwn(valid.body.vendor, 'merchantId'), false);
   assert.equal(Object.hasOwn(valid.body.vendor, '_id'), false);
   assert.equal(fixture.state.reservation, undefined);
   assert.equal(fixture.state.updates[0].filter['vendorApplicationReservation.token'], 'uuid-1');
+  assert.deepEqual(Vendor.publicMarketplaceFilter(), {
+    $or: [{ approvalStatus: 'approved', status: 'active' }, { approvalStatus: { $exists: false }, status: { $exists: false } }],
+    'settings.store.visible': { $ne: false },
+  });
 });
 
-test('store application validation matches Vendor profile fields and rejects malformed input', () => {
-  assert.equal(validateStoreApplication(null), 'Invalid store application');
-  assert.equal(validateStoreApplication({ name: 'Only a name' }), 'A valid logo is required');
-  assert.equal(validateStoreApplication({ ...storeBody(), address: 42 }), 'Invalid address');
-  assert.equal(validateStoreApplication(storeBody()), null);
-});
-
-test('store application requires merchant authentication and rejects forged store identities', async () => {
+test('store provisioning requires merchant authentication', async () => {
   const fixture = createStoreFixture();
   const unauthorizedRouter = storeRouter(fixture, (req, res, next) => {
     if (!req.authenticated) return res.status(401).json({ message: 'Merchant not authenticated' });
     req.merchant = { _id: MERCHANT_ID };
     next();
   });
-  const unauthorized = await callRoute(unauthorizedRouter, '/', 'post', { body: storeBody() });
+  const unauthorized = await callRoute(unauthorizedRouter, '/', 'post', { body: {} });
   assert.equal(unauthorized.statusCode, 401);
-
-  const forged = await callRoute(storeRouter(fixture), '/', 'post', {
-    body: storeBody({ id: 'legacy-vendor', vendorId: 'legacy-vendor', storeId: 'legacy-vendor' }),
-  });
-  assert.equal(forged.statusCode, 400);
   assert.equal(fixture.state.creates.length, 0);
 });
 
-test('existing association and concurrent requests cannot create a second Vendor (mocked model test)', async () => {
+test('existing storefronts are reused and concurrent requests cannot create duplicates', async () => {
   const fixture = createStoreFixture({ existing: [{ _id: 'already-linked', id: 'store-old', merchantId: MERCHANT_ID }] });
   const router = storeRouter(fixture);
-  const duplicate = await callRoute(router, '/', 'post', { body: storeBody() });
-  assert.equal(duplicate.statusCode, 409);
+  const duplicate = await callRoute(router, '/', 'post', { body: {} });
+  assert.equal(duplicate.statusCode, 200);
   assert.equal(fixture.state.creates.length, 0);
 
   const concurrentFixture = createStoreFixture();
   const concurrentRouter = storeRouter(concurrentFixture);
   const results = await Promise.all([
-    callRoute(concurrentRouter, '/', 'post', { body: storeBody() }),
-    callRoute(concurrentRouter, '/', 'post', { body: storeBody({ name: 'Another store' }) }),
+    callRoute(concurrentRouter, '/', 'post', { body: {} }),
+    callRoute(concurrentRouter, '/', 'post', { body: {} }),
   ]);
   assert.deepEqual(results.map((result) => result.statusCode).sort(), [201, 409]);
   assert.equal(concurrentFixture.state.creates.length, 1);
@@ -151,7 +132,7 @@ test('existing association and concurrent requests cannot create a second Vendor
 
 test('expired reservations can be reclaimed (mocked model test)', async () => {
   const fixture = createStoreFixture({ reservation: { token: 'crashed-owner', expiresAt: new Date(Date.now() - 1000) } });
-  const res = await callRoute(storeRouter(fixture), '/', 'post', { body: storeBody() });
+  const res = await callRoute(storeRouter(fixture), '/', 'post', { body: {} });
   assert.equal(res.statusCode, 201);
   assert.equal(fixture.state.creates.length, 1);
   assert.equal(fixture.state.reservation, undefined);
@@ -166,7 +147,7 @@ test('release is conditional on reservation ownership (mocked model test)', asyn
     fixture.state.reservation = { token: 'new-owner', expiresAt: new Date(Date.now() + 60_000) };
     return { modifiedCount: 0 };
   };
-  const res = await callRoute(storeRouter(fixture), '/', 'post', { body: storeBody() });
+  const res = await callRoute(storeRouter(fixture), '/', 'post', { body: {} });
   fixture.MerchantModel.updateOne = originalUpdate;
   assert.equal(res.statusCode, 201);
   assert.equal(fixture.state.reservation.token, 'new-owner');
@@ -176,12 +157,12 @@ test('release is conditional on reservation ownership (mocked model test)', asyn
 test('Vendor insert followed by reservation cleanup failure is safe to retry (mocked model test)', async () => {
   const fixture = createStoreFixture({ failRelease: true });
   const router = storeRouter(fixture);
-  const first = await callRoute(router, '/', 'post', { body: storeBody() });
+  const first = await callRoute(router, '/', 'post', { body: {} });
   assert.equal(first.statusCode, 201);
   fixture.state.failRelease = false;
   fixture.state.reservation.expiresAt = new Date(Date.now() - 1000);
-  const retry = await callRoute(router, '/', 'post', { body: storeBody() });
-  assert.equal(retry.statusCode, 409);
+  const retry = await callRoute(router, '/', 'post', { body: {} });
+  assert.equal(retry.statusCode, 200);
   assert.equal(fixture.state.creates.length, 1);
   assert.equal(fixture.state.vendors.length, 1);
 });
@@ -211,8 +192,10 @@ test('catalog exposes linked Merchant products only while their Vendor is public
   const originals = {
     productCount: Product.countDocuments,
     vendorFind: Vendor.find,
+    merchantFind: Merchant.find,
     merchantCount: MerchantProduct.countDocuments,
     merchantFind: MerchantProduct.find,
+    merchantDistinct: MerchantProduct.distinct,
   };
   const vendor = {
     _id: 'vendor-doc', id: 'merchant-store', name: 'Merchant store', logo: 'logo.png',
@@ -232,6 +215,8 @@ test('catalog exposes linked Merchant products only while their Vendor is public
     }
     return { select() { return this; }, lean: async () => [vendor] };
   };
+  Merchant.find = () => ({ select() { return this; }, lean: async () => [{ _id: MERCHANT_ID, name: 'Test merchant' }] });
+  MerchantProduct.distinct = async () => [MERCHANT_ID];
   MerchantProduct.countDocuments = async () => 1;
   MerchantProduct.find = () => ({
     select() { return this; }, sort() { return this; }, skip() { return this; }, limit() { return this; },
@@ -240,8 +225,10 @@ test('catalog exposes linked Merchant products only while their Vendor is public
   t.after(() => {
     Product.countDocuments = originals.productCount;
     Vendor.find = originals.vendorFind;
+    Merchant.find = originals.merchantFind;
     MerchantProduct.countDocuments = originals.merchantCount;
     MerchantProduct.find = originals.merchantFind;
+    MerchantProduct.distinct = originals.merchantDistinct;
   });
 
   const router = productsRouter;

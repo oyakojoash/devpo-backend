@@ -27,26 +27,32 @@ exports.getOrderById = async (req, res) => {
   }
 };
 
-exports.cancelOrder = async (req, res) => {
+function createCancelOrderHandler({
+  OrderModel = Order, MerchantProductModel = MerchantProduct,
+  notifyMerchantGroups = notifyMerchants, notifyVendorGroups = notifyVendors,
+  voidEarnings = voidAffiliateEarnings, startSession = () => mongoose.startSession(),
+} = {}) {
+return async function cancelOrder(req, res) {
   let session;
   let order;
   try {
-    const snapshot = await Order.findOne({ _id: req.params.id, user: req.user._id, status: { $in: ['pending', 'processing'] } }).lean();
+    const snapshot = await OrderModel.findOne({ _id: req.params.id, user: req.user._id, status: { $in: ['pending', 'processing'] } }).lean();
     if (!snapshot) return res.status(404).json({ message: 'Order not found or can no longer be cancelled' });
     if (!snapshot.merchantGroups?.length) {
-      order = await Order.findOneAndUpdate(
+      order = await OrderModel.findOneAndUpdate(
         { _id: req.params.id, user: req.user._id, status: { $in: ['pending', 'processing'] } },
         { $set: { status: 'cancelled' }, $push: { statusHistory: { status: 'cancelled', actorType: 'customer', actorId: req.user._id } } },
         { new: true, runValidators: true },
       );
       if (!order) return res.status(404).json({ message: 'Order not found or can no longer be cancelled' });
-      if (order.vendorGroups?.length) await notifyVendors(order, 'Order cancelled', `Customer cancelled order ${order._id}.`);
+      if (order.vendorGroups?.length) await notifyVendorGroups(order, 'Order cancelled', `Customer cancelled order ${order._id}.`);
       return res.status(200).json({ message: 'Order cancelled successfully', order });
     }
-    session = await mongoose.startSession();
+    session = await startSession();
     await session.withTransaction(async () => {
-      const current = await Order.findOne({ _id: req.params.id, user: req.user._id, status: { $in: ['pending', 'processing'] } }).session(session);
-      if (!current || current.merchantGroups.some((group) => !['pending', 'rejected', 'cancelled'].includes(group.status))) return;
+      const current = await OrderModel.findOne({ _id: req.params.id, user: req.user._id, status: { $in: ['pending', 'processing'] } }).session(session);
+      if (!current || current.merchantGroups.some((group) =>
+        !['pending', 'rejected', 'cancelled'].includes(group.status) || group.paymentReceivedAt)) return;
       for (const group of current.merchantGroups) {
         if (group.status !== 'pending') continue;
         group.status = 'cancelled';
@@ -54,7 +60,7 @@ exports.cancelOrder = async (req, res) => {
           const line = current.products[index];
           if (line?.sourceType !== 'merchantProduct' || line.stockRestored) continue;
           line.stockRestored = true;
-          await MerchantProduct.updateOne(
+          await MerchantProductModel.updateOne(
             { _id: line.productId, merchant: group.merchant },
             [{ $set: { 'retail.stock': { $add: ['$retail.stock', line.quantity] }, status: { $cond: [{ $eq: ['$status', 'out of stock'] }, 'active', '$status'] } } }],
             { session },
@@ -62,7 +68,7 @@ exports.cancelOrder = async (req, res) => {
         }
       }
       for (const group of current.merchantGroups) {
-        await voidAffiliateEarnings(current._id, group.merchant, { session });
+        await voidEarnings(current._id, group.merchant, { session });
       }
       current.status = 'cancelled';
       current.statusHistory.push({ status: 'cancelled', actorType: 'customer', actorId: req.user._id, changedAt: new Date() });
@@ -72,7 +78,7 @@ exports.cancelOrder = async (req, res) => {
       order = current;
     });
     if (!order) return res.status(404).json({ message: 'Order not found or can no longer be cancelled' });
-    await notifyMerchants(order, 'Order cancelled', `Customer cancelled the pending Merchant items in order ${order._id}.`);
+    await notifyMerchantGroups(order, 'Order cancelled', `Customer cancelled the pending Merchant items in order ${order._id}.`);
     return res.status(200).json({ message: 'Order cancelled successfully', order });
   } catch (error) {
     if (error?.name === 'CastError' || error?.name === 'BSONError') {
@@ -82,3 +88,7 @@ exports.cancelOrder = async (req, res) => {
     return res.status(500).json({ message: 'Failed to cancel order' });
   } finally { if (session) await session.endSession(); }
 };
+}
+
+exports.cancelOrder = createCancelOrderHandler();
+exports.createCancelOrderHandler = createCancelOrderHandler;

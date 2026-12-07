@@ -49,6 +49,9 @@ async function createProductReferral({ affiliateId, affiliatePromotionId, produc
   if (String(promotion.affiliate) !== String(affiliateId)) {
     throw referralError('Affiliate promotion belongs to a different affiliate', 'AFFILIATE_PROMOTION_OWNERSHIP_MISMATCH');
   }
+  if (promotion.status !== 'active') {
+    throw referralError('Affiliate promotion is not active', 'AFFILIATE_PROMOTION_NOT_ELIGIBLE');
+  }
   if (String(promotion.product) !== String(productId)) {
     throw referralError('Affiliate promotion belongs to a different product', 'AFFILIATE_PROMOTION_PRODUCT_MISMATCH');
   }

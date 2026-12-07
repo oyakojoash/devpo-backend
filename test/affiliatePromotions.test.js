@@ -88,8 +88,15 @@ function createStore({ products = [product()], promotions = [], stores = [vendor
   };
   const MerchantModel = { find() { return query(state.merchants); } };
   const VendorModel = {
-    publicMarketplaceFilter: () => ({ approvalStatus: 'approved', status: 'active' }),
-    find() { return query(state.stores); },
+    publicMarketplaceFilter: () => ({ approvalStatus: 'approved', status: 'active', 'settings.store.visible': { $ne: false } }),
+    find(filter = {}) {
+      let stores = state.stores;
+      if (filter.merchantId?.$in) stores = stores.filter((store) => filter.merchantId.$in.some((id) => String(id) === String(store.merchantId)));
+      if (filter.approvalStatus || filter.status || filter.$or) {
+        stores = stores.filter((store) => store.approvalStatus === 'approved' && store.status === 'active' && store.settings?.store?.visible !== false);
+      }
+      return query(stores);
+    },
   };
   return { state, ProductModel, AffiliatePromotionModel, MerchantModel, VendorModel };
 }
@@ -172,6 +179,51 @@ test('catalog includes eligible visible products and excludes default-unapproved
   assert.match(result.body.items[0].id, /^[0-9a-f]{24}$/);
 });
 
+test('catalog includes eligible products for an existing Merchant without a Vendor', async () => {
+  const store = createStore({ stores: [] });
+  const result = await callRoute(affiliateRouter(store), '/catalog', 'get', { query: {}, body: {} });
+
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.items.length, 1);
+  assert.deepEqual(result.body.items[0].merchant, {
+    id: MERCHANT_ID,
+    name: 'Merchant name',
+    storeId: `merchant-store-${MERCHANT_ID}`,
+    storeName: 'Merchant name',
+    logo: '',
+  });
+});
+
+test('catalog still includes eligible products for exactly one public Vendor', async () => {
+  const result = await callRoute(affiliateRouter(createStore()), '/catalog', 'get', { query: {}, body: {} });
+
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.items.length, 1);
+  assert.equal(result.body.items[0].merchant.storeId, 'store-1');
+  assert.equal(result.body.items[0].merchant.storeName, 'Store name');
+});
+
+test('catalog excludes Merchants with a hidden, suspended, or unapproved linked Vendor', async () => {
+  for (const changes of [
+    { settings: { store: { visible: false } } },
+    { status: 'suspended' },
+    { approvalStatus: 'pending' },
+  ]) {
+    const linkedVendor = { ...vendor(), ...changes };
+    const result = await callRoute(affiliateRouter(createStore({ stores: [linkedVendor] })), '/catalog', 'get', { query: {}, body: {} });
+    assert.equal(result.statusCode, 200);
+    assert.deepEqual(result.body.items, []);
+  }
+});
+
+test('catalog excludes products without affiliate promotion enabled', async () => {
+  const disabledProduct = { ...product(), affiliatePromotionEnabled: false };
+  const result = await callRoute(affiliateRouter(createStore({ products: [disabledProduct] })), '/catalog', 'get', { query: {}, body: {} });
+
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(result.body.items, []);
+});
+
 test('catalog searches names literally and matches categories exactly with filtered pagination totals', async () => {
   const matching = product();
   matching.name = 'A+B camera';
@@ -202,8 +254,9 @@ test('catalog rejects invalid, repeated, and overlong search/category query para
 });
 
 test('catalog retains store visibility restrictions when filtering', async () => {
-  const hiddenStore = vendor();
-  const store = createStore({ stores: [hiddenStore, { ...hiddenStore, id: 'store-2' }] });
+  const publicStore = vendor();
+  const hiddenStore = { ...vendor(), id: 'store-2', settings: { store: { visible: false } } };
+  const store = createStore({ stores: [publicStore, hiddenStore] });
   const result = await callRoute(affiliateRouter(store), '/catalog', 'get', { query: { search: 'Test', category: 'General' }, body: {} });
   assert.equal(result.statusCode, 200);
   assert.deepEqual(result.body.items, []);

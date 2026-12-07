@@ -130,7 +130,7 @@ function duplicateKeyWithoutPattern(indexName) {
 }
 
 function promotionModel(promotion) {
-  return { findById: () => ({ lean: async () => promotion }) };
+  return { findById: () => ({ lean: async () => promotion && { status: 'active', ...promotion } }) };
 }
 
 test('product referral creation loads a matching promotion and uses its ownership fields', async () => {

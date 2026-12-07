@@ -7,6 +7,8 @@ const Merchant = require('../models/Merchant');
 const MerchantCounter = require('../models/MerchantCounter');
 const MerchantSession = require('../models/MerchantSession');
 const Image = require('../models/Image');
+const Vendor = require('../models/Vendor');
+const { ensureMerchantStore } = require('./merchantStore');
 const { protectMerchant } = require('../middleware/protectMerchant');
 
 const SESSION_AGE_MS = MerchantSession.MAX_SESSION_AGE_MS;
@@ -68,6 +70,7 @@ const createMerchantAuthRouter = ({
   MerchantModel = Merchant,
   MerchantCounterModel = MerchantCounter,
   MerchantSessionModel = MerchantSession,
+  VendorModel = Vendor,
   ImageModel = Image,
   argon2Module = argon2,
   protect = protectMerchant,
@@ -137,19 +140,21 @@ const createMerchantAuthRouter = ({
     }
     if (!merchant) return res.status(503).json({ message: 'Merchant registration is temporarily unavailable' });
 
+    // Provision before returning a successful registration. Keep the Merchant
+    // record if downstream work fails so retries can recover through login.
+    try {
+      await ensureMerchantStore({ MerchantModel, VendorModel, merchant, randomUUID: crypto.randomUUID, now });
+    } catch (error) {
+      logger.error('Merchant storefront provisioning failed during registration', safeErrorDetails(error));
+      return res.status(500).json({ message: 'Registration failed' });
+    }
+
     let token;
     try {
       ({ token } = await makeSession(merchant));
     } catch (sessionError) {
       logger.error('Merchant session creation failed', safeErrorDetails(sessionError));
-      try {
-        const cleanup = await MerchantModel.deleteOne({ _id: merchant._id });
-        if (cleanup?.deletedCount !== 1) {
-          logger.error('Merchant account cleanup was not confirmed', { code: 'ACCOUNT_CLEANUP_NOT_CONFIRMED' });
-        }
-      } catch (cleanupError) {
-        logger.error('Merchant account cleanup failed', safeErrorDetails(cleanupError));
-      }
+      // Leave the account and its storefront recoverable; a retry can log in.
       return res.status(500).json({ message: 'Registration failed' });
     }
 
